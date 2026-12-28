@@ -1,0 +1,72 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: agentgateway
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: agentgateway
+  template:
+    metadata:
+      labels:
+        app: agentgateway
+    spec:
+      initContainers:
+        - name: valkey
+          image: valkey/valkey-bundle:9.2.2-alpine
+          restartPolicy: Always
+          args: ["valkey-server", "--appendonly", "yes"]
+          startupProbe:
+            tcpSocket:
+              port: 6379
+            periodSeconds: 3
+            failureThreshold: 10
+          resources:
+            limits:
+              cpu: "1"
+              memory: 1Gi
+
+        - name: semantic-router
+          image: ${REGISTRY}/vllm-sr:${VSR_TAG}
+          restartPolicy: Always
+          args: ["/app/config/config.yaml"]
+          startupProbe:
+            tcpSocket:
+              port: 50051
+            periodSeconds: 10
+            failureThreshold: 48
+          resources:
+            limits:
+              cpu: "4"
+              memory: 12Gi
+
+      containers:
+        - name: agentgateway
+          image: ${REGISTRY}/agentgateway:${AGW_TAG}
+          ports:
+            - containerPort: 8080
+          env:
+            - name: GCP_PROJECT_ID
+              value: "${GCP_PROJECT_ID}"
+            - name: RUST_LOG
+              value: agentgateway=info
+          readinessProbe:
+            tcpSocket:
+              port: 8080
+            periodSeconds: 5
+          resources:
+            limits:
+              cpu: "1"
+              memory: 1Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: agentgateway
+spec:
+  selector:
+    app: agentgateway
+  ports:
+    - port: 8080
+      targetPort: 8080

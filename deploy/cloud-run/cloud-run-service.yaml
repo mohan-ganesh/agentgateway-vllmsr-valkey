@@ -1,0 +1,82 @@
+# __TOKENS__ are stamped by deploy/cloud-run/cloudbuild.yaml — do not edit by hand.
+apiVersion: serving.knative.dev/v1
+kind: Service
+metadata:
+  name: agentgateway
+  annotations:
+    run.googleapis.com/launch-stage: BETA
+    # Default private/authenticated ingress recommended; change to `all` only if
+    # agentgateway JWT/policy auth fails closed on every route.
+    run.googleapis.com/ingress: all
+spec:
+  template:
+    metadata:
+      annotations:
+        # Startup order: valkey -> semantic-router -> agentgateway.
+        run.googleapis.com/container-dependencies: '{"agentgateway":["semantic-router"],"semantic-router":["valkey"]}'
+        run.googleapis.com/startup-cpu-boost: "true"
+        # Warm single replica: avoids multi-minute CPU model load on cold requests.
+        # maxScale=1 because each sidecar Valkey instance is an isolated cache.
+        autoscaling.knative.dev/minScale: "1"
+        autoscaling.knative.dev/maxScale: "1"
+        run.googleapis.com/session-affinity: "true"
+    spec:
+      serviceAccountName: agentgateway-runtime@__PROJECT_ID__.iam.gserviceaccount.com
+      containers:
+        # Total pod resources: 6 vCPU (1 + 4 + 1), 14 GiB RAM (1 + 12 + 1).
+        - name: agentgateway
+          image: __REGISTRY__/agentgateway:__AGW_TAG__
+          ports:
+            - containerPort: 8080
+          startupProbe:
+            tcpSocket:
+              port: 8080
+            initialDelaySeconds: 15
+            periodSeconds: 10
+            failureThreshold: 36
+          env:
+            - name: GCP_PROJECT_ID
+              value: __PROJECT_ID__
+            - name: RUST_LOG
+              value: agentgateway=info
+            # Uncomment if enabling UI OIDC block in config.yaml:
+            # - name: OIDC_ISSUER
+            #   value: __OIDC_ISSUER__
+            # - name: GATEWAY_PUBLIC_URL
+            #   value: __GATEWAY_PUBLIC_URL__
+            # - name: OIDC_CLIENT_ID
+            #   valueFrom: { secretKeyRef: { name: agw-oidc-client-id, key: latest } }
+            # - name: OIDC_CLIENT_SECRET
+            #   valueFrom: { secretKeyRef: { name: agw-oidc-client-secret, key: latest } }
+          resources:
+            limits:
+              cpu: "1"
+              memory: 1Gi
+
+        - name: semantic-router
+          image: __REGISTRY__/vllm-sr:__VSR_TAG__
+          args: ["/app/config/config.yaml"]
+          startupProbe:
+            tcpSocket:
+              port: 50051
+            initialDelaySeconds: 15
+            periodSeconds: 10
+            failureThreshold: 48 # ~8 min CPU model load window
+          resources:
+            limits:
+              cpu: "4"
+              memory: 12Gi
+
+        - name: valkey
+          image: valkey/valkey-bundle:9.2.2-alpine
+          args: ["valkey-server", "--appendonly", "yes"]
+          startupProbe:
+            tcpSocket:
+              port: 6379
+            initialDelaySeconds: 2
+            periodSeconds: 3
+            failureThreshold: 10
+          resources:
+            limits:
+              cpu: "1"
+              memory: 1Gi

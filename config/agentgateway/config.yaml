@@ -1,0 +1,122 @@
+# Companion config for garvik.dev agentgateway sidecar guide.
+# Validate against: https://agentgateway.dev/schema/config
+#
+# File-only mode by default so this boots with zero external database.
+# Optional: enable Postgres hybrid storage ONLY if you also inject DATABASE_URL.
+# WARNING: In hybrid mode a resource id is owned by EITHER the file OR the DB —
+# declaring the same id in both crash-loops the gateway at startup.
+# config:
+#   database:
+#     url: $DATABASE_URL
+#   storage:
+#     mode: hybrid
+
+gateways:
+  default:
+    port: 8080
+    protocol: HTTP
+
+# Optional Admin UI behind OIDC. Uncomment once OIDC_ISSUER & client secrets are configured.
+# ui:
+#   gateways:
+#     - default
+#   policies:
+#     oidc:
+#       issuer: $OIDC_ISSUER
+#       clientId: $OIDC_CLIENT_ID
+#       clientSecret: $OIDC_CLIENT_SECRET
+#       redirectURI: $GATEWAY_PUBLIC_URL/oauth/callback
+#       scopes:
+#         - profile
+#         - email
+#       sessionTtl: 1h
+
+# Optional: Single-endpoint MCP multiplexing + CEL policy-as-code.
+# Filters BOTH tools/list (dynamic discovery) AND tools/call (enforcement).
+# Requires jwtAuth so jwt.* claims are verified before evaluation.
+# Note: mcpAuthorization does NOT inspect tool arguments — put arg checks in
+# mcpGuardrails or deterministic backend code.
+# mcp:
+#   policies:
+#     mcpAuthorization:
+#       rules:
+#         - 'mcp.tool.target == "orders-api" && mcp.tool.name == "getOrders" && has(jwt.scopes) && "orders.read" in jwt.scopes'
+#         - 'mcp.tool.target == "billing-api" && mcp.tool.name == "getInvoices" && has(jwt.scopes) && "billing.read" in jwt.scopes'
+
+llm:
+  providers:
+    - name: vertex
+      provider: vertex
+
+  policies:
+    # DEMO ONLY: Rejects requests missing a known tier header before classifier/LLM spend.
+    # For production, bind entitlement strictly from verified JWT claims (jwt.*) and strip
+    # caller-supplied x-entitlement-tier headers before extProc executes.
+    authorization:
+      rules:
+        - >-
+          "x-entitlement-tier" in request.headers &&
+          request.headers["x-entitlement-tier"] in ["standard", "premium"]
+
+    # Decision & Cache Plane: vLLM Semantic Router sidecar.
+    # Note on failOpen: in agentgateway, failOpen bypasses extProc only if the
+    # request body has NOT started streaming yet (e.g. router unreachable on connect).
+    # Once fullDuplexStreamed starts sending the body, mid-stream errors fail closed.
+    extProc:
+      host: localhost:50051
+      failureMode: failOpen
+      processingOptions:
+        requestHeaderMode: send
+        requestBodyMode: fullDuplexStreamed
+        responseHeaderMode: send
+        responseBodyMode: buffered # Needed so router can write full responses to Valkey
+        requestTrailerMode: send
+        responseTrailerMode: send
+        allowModeOverride: true
+
+  models:
+    # ── Client-facing entrypoints (callers send these names) ──────────────────
+    # Chat path: guardrails + intent/complexity routing + semantic cache.
+    - name: chat-router
+      provider: vertex
+      params:
+        vertexProject: $GCP_PROJECT_ID
+        vertexRegion: us # Gemini 4 models require multi-region "us"
+        model: gemini-4-hydrogen
+
+    # Tool-calling agent path: guardrails + routing only, NO semantic cache.
+    - name: agent-router
+      provider: vertex
+      params:
+        vertexProject: $GCP_PROJECT_ID
+        vertexRegion: us
+        model: gemini-4-hydrogen
+
+    # ── Router targets (the router rewrites `model` to one of these) ──────────
+    # Monitor direct calls to target names: callers sending gemini-flash directly
+    # bypass router recipes, guardrails, and caching unless restricted by policy.
+    - name: gemini-flash
+      provider: vertex
+      params:
+        vertexProject: $GCP_PROJECT_ID
+        vertexRegion: us
+        model: gemini-4-hydrogen
+
+    # Intent-routed frontier model (reached via router decisions).
+    - name: gemini-pro-intent
+      provider: vertex
+      params:
+        vertexProject: $GCP_PROJECT_ID
+        vertexRegion: us
+        model: gemini-4-carbon
+
+    # Direct frontier access, gated to premium tier.
+    - name: gemini-pro
+      provider: vertex
+      params:
+        vertexProject: $GCP_PROJECT_ID
+        vertexRegion: us
+        model: gemini-4-carbon
+      authorization:
+        rules:
+          - 'request.headers["x-entitlement-tier"] == "premium"'

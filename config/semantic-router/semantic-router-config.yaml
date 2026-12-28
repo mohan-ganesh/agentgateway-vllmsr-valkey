@@ -1,0 +1,313 @@
+# vLLM Semantic Router v0.5 recipe configuration.
+# Validate locally or in CI with: vllm-sr config validate --config semantic-router-config.yaml
+version: v0.5
+listeners: []
+
+# Map client-facing model names to recipes. Any model name NOT listed here
+# bypasses routing, guardrails, and semantic caching.
+entrypoints:
+  - model_names:
+      - chat-router
+    recipe: default
+    default: true
+  - model_names:
+      - agent-router
+    recipe: agent
+
+providers:
+  defaults:
+    model: gemini-flash-backend
+  models:
+    # In ExtProc mode, provider_model_id MUST match a name in agentgateway's llm.models[].
+    # The router rewrites the request's `model` field rather than proxying back to :8080.
+    - name: gemini-flash-backend
+      provider_model_id: gemini-flash
+      api_format: openai
+      backend_refs:
+        - name: agentgateway-llm
+          endpoint: localhost:8080
+          weight: 1
+    - name: gemini-pro-backend
+      provider_model_id: gemini-pro
+      api_format: openai
+      backend_refs:
+        - name: agentgateway-llm
+          endpoint: localhost:8080
+          weight: 1
+    - name: gemini-pro-intent-backend
+      provider_model_id: gemini-pro-intent
+      api_format: openai
+      backend_refs:
+        - name: agentgateway-llm
+          endpoint: localhost:8080
+          weight: 1
+
+recipes:
+  # Agent (tool-calling) recipe: guardrails only. NO response_cache — caching
+  # tool-call responses triggers 502s and stale actions.
+  - name: agent
+    signals:
+      jailbreak:
+        - name: prompt-attack
+          predicate:
+            gte: 0.5
+          deployment: primary
+          timeout_ms: 5000
+    decisions:
+      - name: block_jailbreak_agent
+        priority: 500
+        rules:
+          operator: AND
+          on_unknown: no_match
+          conditions:
+            - type: jailbreak
+              name: prompt-attack
+        plugins:
+          - type: fast_response
+            configuration:
+              message: "This request cannot be processed."
+              block: true
+
+  - name: default
+    signals:
+      jailbreak:
+        - name: prompt-attack
+          predicate:
+            gte: 0.5
+          deployment: primary
+          timeout_ms: 5000
+      complexity:
+        - name: needs_reasoning
+          description: Escalate multi-step reasoning or synthesis-heavy prompts.
+          labels: [medium, hard]
+      keywords:
+        # Baseline explicit PII floor. Layer classifier-based PII before regulated traffic.
+        - name: pii_explicit
+          operator: OR
+          keywords:
+            - ssn
+            - social security
+            - date of birth
+            - date-of-birth
+            - dob
+            - credit card
+            - card number
+            - cvv
+            - bank account
+            - routing number
+            - passport number
+            - driver's license
+            - tax id
+          case_sensitive: false
+        - name: complex_reasoning
+          operator: OR
+          keywords:
+            - compare
+            - comparison
+            - versus
+            - " vs "
+            - which is better
+            - recommend
+            - should i choose
+            - what are my options
+            - what should i do
+            - explain why
+            - why was
+            - why did
+            - help me understand
+            - walk me through
+            - pros and cons
+            - trade-off
+            - root cause
+            - troubleshoot
+            - what happens if
+            - step by step
+          case_sensitive: false
+        - name: generic_faq
+          operator: OR
+          keywords:
+            - pricing
+            - price list
+            - refund policy
+            - return policy
+            - shipping policy
+            - warranty
+            - business hours
+            - terms of service
+            - privacy policy
+            - supported platforms
+            - system requirements
+          case_sensitive: false
+        - name: user_specific
+          operator: OR
+          keywords:
+            - my account
+            - my order
+            - my invoice
+            - my subscription
+            - my balance
+            - my ticket
+            - my history
+            - my profile
+          case_sensitive: false
+
+    decisions:
+      - name: block_jailbreak
+        priority: 500
+        rules:
+          operator: AND
+          on_unknown: no_match
+          conditions:
+            - type: jailbreak
+              name: prompt-attack
+        plugins:
+          - type: fast_response
+            configuration:
+              message: "This request cannot be processed."
+              block: true
+
+      - name: block_pii
+        priority: 495
+        rules:
+          operator: AND
+          conditions:
+            - type: keyword
+              name: pii_explicit
+        plugins:
+          - type: fast_response
+            configuration:
+              message: "Please do not include personal information such as SSNs, card numbers, or account numbers in your message. Describe your situation in general terms."
+              block: true
+
+      - name: complex_reasoning_query
+        priority: 300
+        rules:
+          operator: AND
+          conditions:
+            - type: keyword
+              name: complex_reasoning
+        modelRefs:
+          - model: gemini-pro-intent-backend
+            use_reasoning: false
+
+      - name: complex_reasoning_ml
+        priority: 250
+        rules:
+          operator: AND
+          conditions:
+            - type: complexity
+              name: needs_reasoning
+        modelRefs:
+          - model: gemini-pro-intent-backend
+            use_reasoning: false
+
+      # CRITICAL: priority 220 MUST sit ABOVE generic_faq_cached (200) so mixed
+      # prompts like "What is your refund policy for my order?" never enter the
+      # shared semantic cache.
+      - name: user_specific_query
+        priority: 220
+        rules:
+          operator: AND
+          conditions:
+            - type: keyword
+              name: user_specific
+        modelRefs:
+          - model: gemini-flash-backend
+            use_reasoning: false
+
+      # Shared semantic FAQ cache. Partition by tenant/segment before production.
+      - name: generic_faq_cached
+        priority: 200
+        rules:
+          operator: AND
+          conditions:
+            - type: keyword
+              name: generic_faq
+        modelRefs:
+          - model: gemini-flash-backend
+            use_reasoning: false
+        plugins:
+          - type: response_cache
+            configuration:
+              enabled: true # REQUIRED — omitting silently disables caching
+              mode: semantic
+              scope: global # Safe ONLY for public, non-tenant-specific FAQs
+              semantic:
+                match:
+                  recall:
+                    min_similarity: 0.85
+                    top_k: 5
+              ttl_seconds: 3600
+
+global:
+  # Intentionally NO global response_cache (breaks agent-router tool-call turns).
+  router:
+    config_source: file
+    strategy: priority
+    clear_route_cache: false
+    model_selection:
+      enabled: false
+    streamed_body:
+      enabled: true
+      max_bytes: 10485760
+      timeout_sec: 30
+    skip_processing:
+      enabled: true
+  services:
+    observability:
+      metrics:
+        enabled: true
+      tracing:
+        enabled: false
+    authz:
+      fail_open: true # Review before production — flip to false once authz provider is wired
+      identity:
+        user_id_header: x-authz-user-id
+        user_groups_header: x-entitlement-tier
+      providers: []
+    ratelimit:
+      providers: []
+  model_catalog:
+    # Note: vSR v0.5 implicitly pre-declares `primary` and `vela-embedding` and starts
+    # them only when referenced. Declaring `primary` here swaps in Vela-2.0-0.8B;
+    # `vela-embedding` resolves to Vela-1.0-Encoder-307M-Embedding automatically.
+    deployments:
+      primary:
+        provider: model_runtime
+        artifact: vllm-sr/Vela-2.0-0.8B
+    system:
+      decision_model:
+        deployment: primary
+    embeddings:
+      default:
+        deployment: vela-embedding
+  stores:
+    response_cache:
+      backend_type: valkey
+      embedding:
+        deployment: vela-embedding
+      valkey:
+        connection:
+          host: localhost
+          port: 6379
+          database: 0
+          password: ""
+          timeout: 30
+          tls:
+            enabled: false # Enable TLS + AUTH when promoting to managed Valkey
+        index:
+          name: semantic_cache_idx
+          prefix: "semantic-cache:"
+          vector_field:
+            name: embedding
+            dimension: 768 # Vela-1.0-Encoder-307M-Embedding output dim
+            metric_type: COSINE
+          index_type: HNSW
+          params:
+            M: 16
+            efConstruction: 64
+        search:
+          topk: 5
+        development:
+          drop_index_on_startup: false
+          auto_create_index: true

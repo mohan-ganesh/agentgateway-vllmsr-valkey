@@ -1,0 +1,15 @@
+ARG VSR_VERSION=v0.5.0
+FROM ghcr.io/vllm-project/semantic-router/vllm-sr:${VSR_VERSION}
+
+# Pre-bake model weights BEFORE copying config.yaml so config-only edits
+# rebuild in seconds from Docker layer cache and cold starts skip HF downloads.
+RUN python3 -c "\
+    from huggingface_hub import snapshot_download; \
+    snapshot_download('vllm-sr/Vela-1.0-Encoder-307M-Embedding', \
+    local_dir='/app/models/Vela-1.0-Encoder-307M-Embedding', \
+    ignore_patterns=['*.msgpack', '*.h5', 'flax_model*', 'tf_model*']); \
+    snapshot_download('vllm-sr/Vela-2.0-0.8B', \
+    local_dir='/app/models/Vela-2.0-0.8B', \
+    ignore_patterns=['*.msgpack', '*.h5', 'flax_model*', 'tf_model*'])"
+
+COPY semantic-router-config.yaml /app/config/config.yaml

@@ -1,0 +1,63 @@
+# Local sandbox: all 3 containers share `sandbox-net`'s network namespace so they
+# communicate over localhost identically to Cloud Run and Kubernetes pods, with
+# clean startup ordering: valkey -> semantic-router -> agentgateway.
+#
+# Requires ~14 GiB RAM allocated to Docker Desktop / Colima / Linux host.
+services:
+  sandbox-net:
+    image: registry.k8s.io/pause:3.10
+    ports:
+      - "8080:8080"
+
+  valkey:
+    image: valkey/valkey-bundle:9.2.2-alpine
+    network_mode: "service:sandbox-net"
+    depends_on:
+      - sandbox-net
+    command: ["valkey-server", "--appendonly", "yes"]
+    healthcheck:
+      test: ["CMD", "valkey-cli", "ping"]
+      interval: 3s
+      timeout: 2s
+      retries: 10
+
+  semantic-router:
+    build:
+      context: ./config/semantic-router
+      dockerfile: Dockerfile.vsr
+      args:
+        VSR_VERSION: v0.5.0
+    network_mode: "service:sandbox-net"
+    command: ["/app/config/config.yaml"]
+    depends_on:
+      valkey:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "python3 -c \"import socket; socket.create_connection(('127.0.0.1', 50051), 3).close()\""]
+      interval: 10s
+      timeout: 5s
+      retries: 48   # ~8 min CPU model initialization window
+      start_period: 15s
+
+  agentgateway:
+    build:
+      context: ./config/agentgateway
+      args:
+        AGW_VERSION: v1.8.1
+    network_mode: "service:sandbox-net"
+    env_file:
+      - .env
+    environment:
+      GOOGLE_APPLICATION_CREDENTIALS: /secrets/adc.json
+      RUST_LOG: agentgateway=info
+    volumes:
+      - ${GOOGLE_APPLICATION_CREDENTIALS:-~/.config/gcloud/application_default_credentials.json}:/secrets/adc.json:ro
+    depends_on:
+      semantic-router:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c 'echo > /dev/tcp/127.0.0.1/8080'"]
+      interval: 10s
+      timeout: 5s
+      retries: 18
+      start_period: 20s

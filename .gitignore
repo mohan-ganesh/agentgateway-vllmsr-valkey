@@ -1,0 +1,6 @@
+.env
+*.stamped.yaml
+cloud-run-service-stamped.yaml
+.DS_Store
+__pycache__/
+*.pyc
